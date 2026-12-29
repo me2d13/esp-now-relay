@@ -8,11 +8,16 @@
 WiFiClient espClient;
 
 bool connectWifi() {
+    WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    while (WiFi.waitForConnectResult() != WL_CONNECTED) {
-        LOGGER.println("Connection Failed! Rebooting...");
-        return false;
+    const unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED) {
+        if (millis() - start > 30000) {
+            LOGGER.println("Connection Failed! Rebooting...");
+            return false;
+        }
+        delay(100);
     }
     LOGGER.println("Ready");
     char message[100];
@@ -22,7 +27,7 @@ bool connectWifi() {
 }
 
 void setupOTA() {
-    ArduinoOTA.setHostname("ESP32-ESPNOW-GW-OTA");
+    ArduinoOTA.setHostname(MY_NAME);
     //ArduinoOTA.setPassword("admin");
     ArduinoOTA.onStart([]() {
         String type;

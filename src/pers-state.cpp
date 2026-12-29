@@ -3,14 +3,22 @@
 #include <ArduinoJson.h>
 #include <LittleFS.h>
 #include "esp-now.h"
+#include "config.h"
 
 #define PERS_STATE_FILE "/state.json"
+#define PERS_STATE_TEMP_FILE "/state.tmp"
+#define MAX_SAVE_DELAY_MS 5000
 
 PersState state;
 
 void stateMessageHandler(JsonDocument &doc, uint8_t *mac) {
-    int otaMsParam = doc["otaMs"];
+    int otaMsParam = doc["otaMs"] | 0;
     if (otaMsParam > 0) {
+        // This mode stops gate control, so only the gateway may start it
+        if (!isFromGateway(mac)) {
+            Serial.println("OTA request from unknown sender, ignoring");
+            return;
+        }
         Serial.print("OTA requested for ");
         Serial.print(otaMsParam);
         Serial.println("ms. Writing to state...");
@@ -58,19 +66,20 @@ void PersState::loadState()
     }
     state.otaMs = stateDocument["otaMs"];
     // read last ip
-    const char *lastIpJson = stateDocument["lastIp"];
+    strlcpy(state.lastIp, stateDocument["lastIp"] | "", sizeof(state.lastIp));
 
     // read clients
     int clientCount = 0;
     for (JsonObject clientJson : stateDocument["clients"].as<JsonArray>()) {
-        int counter = clientJson["counter"];
-        const char* name = clientJson["name"];
-        const char* macStr = clientJson["mac"];
+        uint32_t counter = clientJson["counter"];
+        const char* name = clientJson["name"] | "";
+        const char* macStr = clientJson["mac"] | "";
         if (clientCount < MAX_CLIENTS) {
             Client *client = &state.clients[clientCount];
             client->counter = counter;
-            strcpy(client->name, name);
-            sscanf(macStr, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &client->mac[0], &client->mac[1], &client->mac[2], &client->mac[3], &client->mac[4], &client->mac[5]);
+            strlcpy(client->name, name, sizeof(client->name));
+            int parts = sscanf(macStr, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", &client->mac[0], &client->mac[1], &client->mac[2], &client->mac[3], &client->mac[4], &client->mac[5]);
+            if (parts != 6) continue; // damaged entry
             client->channel = clientJson["channel"];
             clientCount++;
         }
@@ -79,7 +88,6 @@ void PersState::loadState()
     Serial.print("State loaded from file with ");
     Serial.print(clientCount);
     Serial.println(" clients");
-    strcpy(state.lastIp, lastIpJson);
     file.close();
 }
 
@@ -90,8 +98,9 @@ String mac2string(uint8_t *mac)
     return String(macStr);
 }
 
-void PersState::saveState()
+bool PersState::saveState()
 {
+    savePending = false;
     JsonDocument stateDocument;
     stateDocument["lastIp"] = lastIp;
     stateDocument["otaMs"] = otaMs;
@@ -105,15 +114,43 @@ void PersState::saveState()
         client["channel"] = this->clients[i].channel;
     }
 
-    File file = LittleFS.open(PERS_STATE_FILE, "w");
-    if (!file)
+    // Write a new file and swap it in one step. If the power fails, the old file stays valid.
+    const size_t expected = measureJson(stateDocument);
+    File file = LittleFS.open(PERS_STATE_TEMP_FILE, "w");
+    const size_t written = file ? serializeJson(stateDocument, file) : 0;
+    file.close();
+    if (written != expected || !LittleFS.rename(PERS_STATE_TEMP_FILE, PERS_STATE_FILE))
     {
-        Serial.println("Failed to open state file for writing");
+        Serial.println("Failed to write state file");
+        return false;
+    }
+    Serial.println("State written to file");
+    return true;
+}
+
+void loopPersState(bool busy)
+{
+    static unsigned long pendingSinceMs = 0;
+    static bool wasPending = false;
+    if (!state.savePending)
+    {
+        wasPending = false;
         return;
     }
-    serializeJson(stateDocument, file);
-    Serial.println("State written to file");
-    file.close();
+    if (!wasPending)
+    {
+        wasPending = true;
+        pendingSinceMs = millis();
+    }
+    if (busy && millis() - pendingSinceMs < MAX_SAVE_DELAY_MS) return;
+
+    if (!state.saveState())
+    {
+        JsonDocument doc;
+        doc["log"] = "State could not be saved";
+        uint8_t gatewayMac[] = GATEWAY_MAC;
+        sendJsonDocumentToEspNow(doc, gatewayMac);
+    }
 }
 
 // in constructor, reset clients memory to block of zeros

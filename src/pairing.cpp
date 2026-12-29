@@ -4,21 +4,18 @@
 #include "config.h"
 #include "pers-state.h"
 #include <ArduinoJson.h>
-#include "crypto.h"
+#include "relay.h"
+#include "relay_logic.h"
 
-unsigned long pairingEndMilis = 0;
+static Timer pairingTimer;
 int pairingChannel = -1;
 
 bool isPairing() {
-    if (pairingEndMilis > 0) {
-        bool inInterval = millis() < pairingEndMilis;
-        if (!inInterval) {
-            pairingEndMilis = 0;
-            digitalWrite(LED_PIN, HIGH);
-        }
-        return inInterval;
+    if (pairingTimer.isExpired(millis())) {
+        pairingTimer.stop();
+        digitalWrite(LED_PIN, HIGH);
     }
-    return false;
+    return pairingTimer.isActive();
 }
 
 void sendPairingResponse(Client *client, int id) {
@@ -48,39 +45,31 @@ void sendNewPairingLog(Client *client, int index) {
 }
 
 void processActualPairingMessage(JsonDocument &doc, uint8_t *mac) {
-    int pairMagic = doc["pairMagic"];
-    int counter = doc["counter"];
+    // the caller has already checked the magic number
+    const uint32_t counter = doc["counter"] | 0U;
     int id = doc["id"];
-    const char *from = doc["from"];
-    Serial.print("Pairing request from ");
-    Serial.print(from);
-    Serial.print(", magic: ");
-    Serial.print(pairMagic);
-    Serial.print(", counter: ");
-    Serial.print(counter);
-    Serial.print(", id: ");
-    Serial.print(id);
-    Serial.print(", current channel: ");
-    Serial.println(pairingChannel);
-    if (pairMagic == PAIRING_MAGIC) {
-        // add to client list
-        if (state.clientCount < MAX_CLIENTS) {
-            Client *client = &state.clients[state.clientCount];
-            memcpy(client->mac, mac, 6);
-            client->counter = counter;
-            strcpy(client->name, from);
-            client->channel = pairingChannel;
-            state.clientCount++;
-            state.saveState();
-            sendPairingResponse(client, id);
-            sendNewPairingLog(client, state.clientCount - 1);
-        } else {
+    const char *from = doc["from"] | "unknown";
+    Serial.printf("Pairing request from %s, counter: %u, id: %d, current channel: %d\n",
+                  from, (unsigned) counter, id, pairingChannel);
+
+    // Pairing a known button again replaces its entry, otherwise the old one would still be used
+    int index = findPairedButton(state.clients, state.clientCount, mac, from);
+    if (index < 0) {
+        if (state.clientCount >= MAX_CLIENTS) {
             Serial.println("Client list is full");
+            return;
         }
-    } else {
-        Serial.print("Invalid magic. Received: ");
-        Serial.println(pairMagic);
+        index = state.clientCount++;
     }
+    Client *client = &state.clients[index];
+    memcpy(client->mac, mac, 6);
+    // The first press uses the same counter value as the pairing request
+    client->counter = counter > 0 ? counter - 1 : 0;
+    strlcpy(client->name, from, sizeof(client->name));
+    client->channel = pairingChannel;
+    state.requestSave();
+    sendPairingResponse(client, id);
+    sendNewPairingLog(client, index);
 }
 
 void sendPairedClients() {
@@ -104,17 +93,17 @@ void unpairClient(JsonDocument &doc) {
     int index = doc["index"] | -1;
     if (index >= 0 && index < state.clientCount) {
         for (int i = index; i < state.clientCount - 1; i++) {
-            memcpy(&state.clients[i], &state.clients[i + 1], sizeof(Client));
+            state.clients[i] = state.clients[i + 1];
         }
         state.clientCount--;
-        state.saveState();
+        state.requestSave();
         Serial.print("Client at index ");
         Serial.print(index);
         Serial.println(" unpaired");
     } else if (index == -1) {
         state.clientCount = 0;
         memset(state.clients, 0, sizeof(state.clients));
-        state.saveState();
+        state.requestSave();
         Serial.println("All clients unpaired");
     } else {
         Serial.println("Invalid index to unpair");
@@ -125,15 +114,13 @@ void pairingMessageHandler(JsonDocument &doc, uint8_t *mac) {
     int pairMs = doc["pairMs"] | 0;
     // message to start pairing
     if (pairMs > 0) {
-        int channel = doc["channel"] | -1;
-        if (channel == -1) {
-            Serial.println("Pairing chanel not provided, request ignored");
+        if (!isFromGateway(mac)) {
+            Serial.println("Pairing request from unknown sender");
             return;
         }
-        // compare sender's mac with gateway's mac
-        byte gatewayMac[] = GATEWAY_MAC;
-        if (memcmp(mac, gatewayMac, 6) != 0) {
-            Serial.println("Pairing request from unknown sender");
+        int channel = doc["channel"] | 0;
+        if (channel < 1 || channel > RELAY_NUMBER) {
+            Serial.println("Pairing channel missing or invalid, request ignored");
             return;
         }
         Serial.print("Pairing requested for ");
@@ -141,7 +128,7 @@ void pairingMessageHandler(JsonDocument &doc, uint8_t *mac) {
         Serial.print("ms ");
         Serial.print("on channel ");
         Serial.println(channel);
-        pairingEndMilis = millis() + pairMs;
+        pairingTimer.start(millis(), pairMs);
         pairingChannel = channel - 1;
         digitalWrite(LED_PIN, LOW);
     }
@@ -156,7 +143,12 @@ void pairingMessageHandler(JsonDocument &doc, uint8_t *mac) {
                 Serial.println("Pairing message received outside pairing interval");
             }
         } else {
-            const char *action = doc["action"];
+            // The list of remotes may be read and changed only by the gateway
+            if (!isFromGateway(mac)) {
+                Serial.println("Pairing action from unknown sender");
+                return;
+            }
+            const char *action = doc["action"] | "";
             if (strcmp(action, "list") == 0) {
                 sendPairedClients();
             } else if (strcmp(action, "unpair") == 0) {

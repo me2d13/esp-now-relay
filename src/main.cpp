@@ -7,53 +7,48 @@
 #include "pers-state.h"
 #include "wifi-ota.h"
 #include "pairing.h"
+#include "led.h"
+#include "relay_logic.h"
+#include "version.h"
 
 #define DEBUG 1
 
-unsigned long otaEndMilis = 0;
+#define MAX_OTA_MS (10UL * 60 * 1000) // the gate cannot be controlled meanwhile
+
+static Timer otaTimer;
 unsigned long lastBlickMilis = 0;
 
+void otaSetup(unsigned long ms) {
+  ms = min(ms, MAX_OTA_MS);
+  Serial.printf("OTA requested for %lu ms\n", ms);
+  // Forget the request first: whatever happens next, the following start is a normal one
+  state.otaMs = 0;
+  state.saveState();
 
-void blickTimes(int times);
-void sendRelayStateToEspNow(int index, int state);
-
-void otaSetup(int ms) {
-  Serial.print("OTA requested for ");
-  Serial.print(ms);
-  Serial.println(" ms");
-  bool wifiConnected = connectWifi();
-  if (wifiConnected) {
-    setupOTA();
-    char ip[16];
-    getIp(ip);
-    Serial.print("Connected, my IP: ");
-    Serial.println(ip);
-    strcpy(state.lastIp, ip);
-    state.otaMs = 0;
+  if (!connectWifi()) {
+    strlcpy(state.lastIp, "Can't connect", sizeof(state.lastIp));
     state.saveState();
-    otaEndMilis = millis() + ms;
-  } else {
-    strcpy(state.lastIp, (char *) "Can't connect");
-    state.otaMs = 0;
-    state.saveState();
-    delay(20000);
+    delay(1000);
     ESP.restart();
+    return;
   }
+  setupOTA();
+  getIp(state.lastIp);
+  Serial.print("Connected, my IP: ");
+  Serial.println(state.lastIp);
+  state.saveState();
+  otaTimer.start(millis(), ms);
 }
 
 void regularSetup() {
   Serial.println("Starting in esp-now mode...");
-  setupCrypto();
-  pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, HIGH);
+  setupLed();
   setupRelay();
   Serial.println("Starting ESP-NOW...");
   setupEspNow();
   // add message handler for led control as lambda function
   addMessageHandler([](JsonDocument &doc, uint8_t *mac) {
-    int times = doc["blickTimes"];
-    if (times > 0)
-      blickTimes(times);
+    blickTimes(doc["blickTimes"] | 0);
   });
   addMessageHandler([](JsonDocument &doc, uint8_t *mac) {
     const char *echoValue = doc["echo"];
@@ -73,12 +68,17 @@ void regularSetup() {
   doc["from"] = MY_NAME;
   doc["ota_ip"] = state.lastIp;
   doc["mac_address"] = getMacAddress();
+  doc["version"] = SW_VERSION;
+  doc["reset"] = ESP.getResetReason();
+  doc["clients"] = state.clientCount;
   uint8_t gatewayMac[] = GATEWAY_MAC;
   sendJsonDocumentToEspNow(doc, gatewayMac);
 }
 
 void setup()
 {
+  // First of all, so the relays can't switch on during start-up
+  setupRelayPins();
   // initialize serial for debugging
   Serial.begin(115200);
   if (DEBUG) {
@@ -96,35 +96,27 @@ void setup()
 
 void loop()
 {
-  // get current millis
-  unsigned long currentMillis = millis();
   // check if OTA is in progress
-  if (otaEndMilis > 0)
+  if (otaTimer.isActive())
   {
     handleOta();
-    if (currentMillis > otaEndMilis)
+    if (otaTimer.isExpired(millis()))
     {
       Serial.println("OTA time passed, restarting...");
       ESP.restart();
     }
   } else {
+    unsigned long currentMillis = millis();
     if (currentMillis - lastBlickMilis >= 60000)
     {
       lastBlickMilis = currentMillis;
       blickTimes(1);
     }
+    loopEspNow();
     loopRelay();
+    loopLed();
     isPairing();
-  }
-}
-
-void blickTimes(int times)
-{
-  for (int i = 0; i < times; i++)
-  {
-    digitalWrite(LED_PIN, LOW);
-    delay(100);
-    digitalWrite(LED_PIN, HIGH);
-    delay(100);
+    // Writing flash takes a while, so not in the middle of a push
+    loopPersState(isPushActive());
   }
 }
